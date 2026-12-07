@@ -142,7 +142,7 @@ grep -qx 'version=0.3.0' "$GITHUB_OUTPUT"
 printf 'PASS: recovery tag and version outputs\n'
 git checkout --quiet --detach "$release_sha"
 : > "$GITHUB_OUTPUT"
-normal_tag=$(git describe --tags "$(git rev-list --tags --max-count=1)")
+normal_tag=$(git describe --tags --exact-match HEAD)
 RECOVERY_TAG= bash -e "$tmp/new-tag.sh"
 grep -qx "tag=$normal_tag" "$GITHUB_OUTPUT"
 printf 'PASS: normal release tag output\n'
