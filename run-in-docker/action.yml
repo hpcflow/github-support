@@ -23,7 +23,7 @@ runs:
   steps:
     - shell: bash
       run: |
-        exec docker run --env GH_TOKEN -v "$GITHUB_WORKSPACE:$Docker_Wd" $Docker_Options --entrypoint sh "$Docker_Image" -c "$Docker_Run" -w "$Docker_Wd"
+        exec docker run --env GH_TOKEN -v "$GITHUB_WORKSPACE:$Docker_Wd" $Docker_Options -w "$Docker_Wd" --entrypoint sh "$Docker_Image" -c "$Docker_Run"
       env:
         Docker_Image: ${{ inputs.image }}
         Docker_Options: ${{ inputs.options }}
