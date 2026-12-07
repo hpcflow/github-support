@@ -76,40 +76,31 @@ on:
           Template parameter.
           Prefix to apply to documentation URL.
       gh-run-attempt:
-        required: true
         type: string
         description: >
           Attribute: `github.run_attempt`
           Which attempt at running the workflow is this?
         default: ${{ github.run_attempt }}
       pr-merged:
-        required: true
         type: string
-        description: >
-          Attribute: `github.event.pull_request.merged`
-          Is this running as the result of a PR being merged?
-        default: ${{ github.event.pull_request.merged }}
+        description: >-
+          Deprecated: determined from the push and associated merged PR.
+        default: ''
       pr-title:
-        required: true
         type: string
-        description: >
-          Attribute: `github.event.pull_request.title`
-          What is the title of the PR that was merged?
-        default: ${{ github.event.pull_request.title }}
+        description: >-
+          Deprecated: determined from the push and associated merged PR.
+        default: ''
       pr-base-ref:
-        required: true
         type: string
-        description: >
-          Attribute: `github.event.pull_request.base.ref`
-          Where was the PR merged into?
-        default: ${{ github.event.pull_request.base.ref }}
+        description: >-
+          Deprecated: determined from the push and associated merged PR.
+        default: ''
       pr-head-ref:
-        required: true
         type: string
-        description: >
-          Attribute: `github.event.pull_request.head.ref`
-          Where was the PR merged from?
-        default: ${{ github.event.pull_request.head.ref }}
+        description: >-
+          Deprecated: determined from the push and associated merged PR.
+        default: ''
       python-version:
         description: >
           Version of Python to use.
@@ -170,24 +161,84 @@ on:
         value: ${{ jobs.update-website.outputs.publish-state == 'success' }}
 
 jobs:
+  release-context:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      eligible: ${{ steps.context.outputs.eligible }}
+      base-ref: ${{ steps.context.outputs.base-ref }}
+    steps:
+      - name: Check release eligibility
+        id: context
+        shell: python
+        env:
+          GH_TOKEN: ${{ secrets.general-token }}
+          REPOSITORY: ${{ inputs.repository }}
+          PRE_BRANCH: ${{ inputs.pre_release_branch }}
+          RELEASE_BRANCH: ${{ inputs.release_branch }}
+          RECOVERY_TAG: ${{ inputs.recovery-tag }}
+        run: |
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          branch = os.environ['GITHUB_REF'].removeprefix('refs/heads/')
+          repository = os.environ['REPOSITORY']
+          if repository != os.environ['GITHUB_REPOSITORY']:
+              raise SystemExit('Release repository must match the calling repository')
+          eligible = False
+          if os.environ['RECOVERY_TAG']:
+              eligible = (os.environ['GITHUB_EVENT_NAME'] == 'workflow_dispatch'
+                          and branch == os.environ['RELEASE_BRANCH'])
+          elif os.environ['GITHUB_EVENT_NAME'] == 'push' and os.environ['GITHUB_RUN_ATTEMPT'] == '1':
+              sha = os.environ['GITHUB_SHA']
+              pages = json.loads(subprocess.check_output([
+                  'gh', 'api', '--paginate', '--slurp',
+                  f'repos/{repository}/commits/{sha}/pulls?per_page=100',
+              ], text=True))
+              matches = [pr for page in pages for pr in page
+                         if pr.get('merged_at') and pr['merge_commit_sha'] == sha
+                         and pr['base']['ref'] == branch
+                         and pr['base']['repo']['full_name'] == repository]
+              if len(matches) == 1:
+                  pr = matches[0]
+                  eligible = '[skip release]' not in pr['title'].lower() and (
+                      branch == os.environ['PRE_BRANCH'] or (
+                          branch == os.environ['RELEASE_BRANCH']
+                          and pr['head']['ref'] == os.environ['PRE_BRANCH']
+                          and (pr['head'].get('repo') or {}).get('full_name') == repository
+                      )
+                  )
+          with Path(os.environ['GITHUB_OUTPUT']).open('a') as stream:
+              stream.write(f'eligible={str(eligible).lower()}\nbase-ref={branch}\n')
+          print(f'Release eligible: {eligible} ({branch})')
   bump-version:
     # Recovery requires manual dispatch. Normal releases skip reruns, unmerged PRs, and unrelated merges.
-    if: (inputs.recovery-tag != '' && github.event_name == 'workflow_dispatch') || (inputs.recovery-tag == '' && inputs.gh-run-attempt == '1' && inputs.pr-merged == 'true' && !contains(inputs.pr-title, '[skip release]') && (inputs.pr-base-ref == inputs.pre_release_branch || (inputs.pr-base-ref == inputs.release_branch && inputs.pr-head-ref == inputs.pre_release_branch)) && (!(github.event && github.event.pull_request) || github.event.pull_request.merged))
+    needs: release-context
+    if: needs.release-context.outputs.eligible == 'true' && (inputs.recovery-tag != '' || github.run_attempt == 1)
     runs-on: ubuntu-latest
     outputs:
       new_tag: ${{ steps.new_tag.outputs.tag }}
       version: ${{ steps.new_tag.outputs.version }}
       changelog: ${{ steps.upload-changelog.outputs.artifact-url }}
-      source-ref: ${{ steps.recovery.outputs.sha }}
+      source-ref: ${{ steps.source.outputs.sha }}
+      base-ref: ${{ needs.release-context.outputs.base-ref }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # get all history and tags
-          ref: ${{ inputs.pr-base-ref }}
+          ref: ${{ inputs.recovery-tag != '' && needs.release-context.outputs.base-ref || github.sha }}
           token: ${{ secrets.commit-token }}
           persist-credentials: ${{ inputs.recovery-tag == '' }}
-          allow-unsafe-pr-checkout: true
+      - name: Prepare release branch
+        if: inputs.recovery-tag == ''
+        env:
+          BASE_BRANCH: ${{ needs.release-context.outputs.base-ref }}
+        run: git checkout -B "$BASE_BRANCH" "$GITHUB_SHA"
       - name: Configure git
         if: inputs.recovery-tag == ''
         uses: $/configure-git
@@ -208,7 +259,7 @@ jobs:
         env:
           TAG: ${{ inputs.recovery-tag }}
           PREVIOUS_TAG: ${{ inputs.recovery-previous-tag }}
-          BASE_BRANCH: ${{ inputs.pr-base-ref }}
+          BASE_BRANCH: ${{ needs.release-context.outputs.base-ref }}
           RELEASE_BRANCH: ${{ inputs.release_branch }}
           REPOSITORY: ${{ inputs.repository }}
           CALLER_REPOSITORY: ${{ github.repository }}
@@ -272,7 +323,7 @@ jobs:
         run: pip install commitizen
 
       - name: Manipulate tags (stable release)
-        if: inputs.recovery-tag == '' && inputs.pr-base-ref == inputs.release_branch
+        if: inputs.recovery-tag == '' && needs.release-context.outputs.base-ref == inputs.release_branch
         id: pre_tag
         # delete all pre-release tags, set current version to the latest stable release,
         run: |
@@ -290,11 +341,11 @@ jobs:
           echo "tag=$CUR_TAG" >> $GITHUB_OUTPUT
 
       - name: Commitizen bump (pre-release) # Bump version strings (pre-release) and add a new tag; commit
-        if: inputs.recovery-tag == '' && inputs.pr-base-ref == inputs.pre_release_branch
+        if: inputs.recovery-tag == '' && needs.release-context.outputs.base-ref == inputs.pre_release_branch
         run: cz bump --prerelease alpha
 
       - name: Commitizen bump # First update version number to latest stable release, then bump to new stable release, add a new tag and commit
-        if: inputs.recovery-tag == '' && inputs.pr-base-ref == inputs.release_branch
+        if: inputs.recovery-tag == '' && needs.release-context.outputs.base-ref == inputs.release_branch
         run: |
           python3 -c '
           from commitizen.bump import update_version_in_files
@@ -318,7 +369,7 @@ jobs:
           if [[ -n "$RECOVERY_TAG" ]]; then
             NEW_TAG="$RECOVERY_TAG"
           else
-            NEW_TAG=$(git describe --tags $(git rev-list --tags --max-count=1))
+            NEW_TAG=$(git describe --tags --exact-match HEAD)
           fi
           echo "NEW_TAG is: $NEW_TAG"
           echo "tag=$NEW_TAG" >> $GITHUB_OUTPUT
@@ -327,28 +378,32 @@ jobs:
           RECOVERY_TAG: ${{ inputs.recovery-tag }}
 
       - name: Generate CHANGELOG (stable release)
-        if: inputs.recovery-tag == '' && inputs.pr-base-ref == inputs.release_branch
+        if: inputs.recovery-tag == '' && needs.release-context.outputs.base-ref == inputs.release_branch
         run: |
           ./git-chglog --output CHANGELOG.md
           git add CHANGELOG.md
 
       - name: Generate CHANGELOG-dev (pre-release)
-        if: inputs.recovery-tag == '' && inputs.pr-base-ref == inputs.pre_release_branch
+        if: inputs.recovery-tag == '' && needs.release-context.outputs.base-ref == inputs.pre_release_branch
         run: |
           ./git-chglog --output CHANGELOG-dev.md
           git add CHANGELOG-dev.md
       - name: Push new CHANGELOG
         if: inputs.recovery-tag == ''
         run: |
-          git tag -d $new_tag
+          git tag -d "$new_tag"
           git commit --amend --no-edit
-          git tag $new_tag
-          git push && git push origin $new_tag
+          git tag "$new_tag"
+          git push --atomic origin "HEAD:refs/heads/$BASE_BRANCH" "refs/tags/$new_tag"
         env:
           new_tag: ${{ steps.new_tag.outputs.tag }}
 
+          BASE_BRANCH: ${{ needs.release-context.outputs.base-ref }}
+      - name: Record release source commit
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Sync release branch into develop branch if exists (stable release)
-        if: inputs.recovery-tag == '' && inputs.pr-base-ref == inputs.release_branch
+        if: inputs.recovery-tag == '' && needs.release-context.outputs.base-ref == inputs.release_branch
         run: |
           exists_in_remote=$(git ls-remote --heads origin "refs/heads/$PRE_BRANCH")
           echo "exists_in_remote: $exists_in_remote"
@@ -380,8 +435,12 @@ jobs:
           PRE_BRANCH: ${{ inputs.pre_release_branch }}
           BASE_BRANCH: ${{ inputs.release_branch }}
 
+      - name: Restore release commit for release notes
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: git checkout --detach "$SOURCE_SHA"
       - name: Generate incremental CHANGELOG for GitHub release body (stable release)
-        if: inputs.pr-base-ref == inputs.release_branch
+        if: needs.release-context.outputs.base-ref == inputs.release_branch
         run: |
           if [[ -n "$RECOVERY_TAG" ]]; then
             tag_pattern="^(${PREVIOUS_TAG//./[.]}|${RECOVERY_TAG//./[.]})$"
@@ -398,7 +457,7 @@ jobs:
           PREVIOUS_TAG: ${{ inputs.recovery-previous-tag }}
 
       - name: Generate incremental CHANGELOG for GitHub release body (pre-release)
-        if: inputs.pr-base-ref == inputs.pre_release_branch
+        if: needs.release-context.outputs.base-ref == inputs.pre_release_branch
         run: |
           ./git-chglog --template .chglog/RELEASE.tpl.md --output CHANGELOG_increment.md "$new_tag"
           cat CHANGELOG_increment.md
@@ -415,7 +474,6 @@ jobs:
   cache-app-data:
     needs: bump-version
     # skip if '[skip release]' is in the PR title; or if merging any branch other than pre_release_branch into release_branch
-    if: "!contains(inputs.pr-title, '[skip release]') && (inputs.pr-base-ref == inputs.pre_release_branch || (inputs.pr-base-ref == inputs.release_branch && inputs.pr-head-ref == inputs.pre_release_branch)) && (!(github.event && github.event.pull_request) || github.event.pull_request.merged)"
     permissions:
       # No write permission
       contents: read
@@ -426,8 +484,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.bump-version.outputs.source-ref || inputs.pr-base-ref }}
-          allow-unsafe-pr-checkout: true
+          ref: ${{ needs.bump-version.outputs.source-ref }}
           persist-credentials: false
 
       - name: Set up python
@@ -490,8 +547,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.bump-version.outputs.source-ref || inputs.pr-base-ref }} # use the validated commit during recovery
-          allow-unsafe-pr-checkout: true
+          ref: ${{ needs.bump-version.outputs.source-ref }}                       # use the validated commit during recovery
           persist-credentials: false
       - name: Set up python ${{ inputs.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -642,8 +698,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.bump-version.outputs.source-ref || inputs.pr-base-ref }} # use the validated commit during recovery
-          allow-unsafe-pr-checkout: true
+          ref: ${{ needs.bump-version.outputs.source-ref }}                       # use the validated commit during recovery
           persist-credentials: false
       - name: Cache dependencies
         uses: $/init-cache
@@ -746,8 +801,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.bump-version.outputs.source-ref || github.ref }}
-          allow-unsafe-pr-checkout: true
+          ref: ${{ needs.bump-version.outputs.source-ref }}
           persist-credentials: false
       - name: Set up python ${{ inputs.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -810,8 +864,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.bump-version.outputs.source-ref || github.ref }}
-          allow-unsafe-pr-checkout: true
+          ref: ${{ needs.bump-version.outputs.source-ref }}
           persist-credentials: false
       - name: Make benchmark directory
         run: |
@@ -849,8 +902,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.bump-version.outputs.source-ref || inputs.pr-base-ref }} # use the validated commit during recovery
-          allow-unsafe-pr-checkout: true
+          ref: ${{ needs.bump-version.outputs.source-ref }}                       # use the validated commit during recovery
           persist-credentials: false
       - name: Set up python ${{ inputs.python-version }}
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -898,7 +950,7 @@ jobs:
             **/${{ inputs.executable_name }}-${{ needs.bump-version.outputs.new_tag }}-macOS-dir.zip
             **/${{ inputs.executable_name }}-${{ needs.bump-version.outputs.new_tag }}-linux-dir.zip
             **/benchmarks.zip
-          prerelease: ${{ inputs.pr-base-ref == inputs.pre_release_branch }}
+          prerelease: ${{ needs.bump-version.outputs.base-ref == inputs.pre_release_branch }}
 
       - name: Release info
         id: get_binary_download_links
@@ -939,32 +991,44 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0 # get all history and tags
-          ref: ${{ needs.bump-version.outputs.source-ref || inputs.pr-base-ref }} # use the validated commit during recovery
+          ref: ${{ needs.bump-version.outputs.source-ref }}                       # use the validated commit during recovery
           token: ${{ secrets.commit-token }}
           persist-credentials: ${{ inputs.recovery-tag == '' }}
-          allow-unsafe-pr-checkout: true
-
       - name: Configure git
         uses: $/configure-git
 
       - name: Write binary links YAML file and push
         run: |
-          echo -e "$BIN_LINKS" > docs/source/released_binaries.yml
+          printf '%s\n' "$BIN_LINKS" > docs/source/released_binaries.yml
           if [[ -z "$RECOVERY_TAG" ]]; then
-            git add .
-            git commit -m "build: update binary download links file [skip ci]"
-            git push
+            git fetch origin "refs/heads/$BASE_BRANCH"
+            if [[ "$(git rev-parse FETCH_HEAD)" != "$SOURCE_SHA" ]]; then
+              echo 'Branch advanced; binary links will be injected into the documentation build.'
+              exit 0
+            fi
+            git checkout -B "$BASE_BRANCH" "$SOURCE_SHA"
+            git add docs/source/released_binaries.yml
+            if ! git diff --cached --quiet; then
+              git commit -m "build: update binary download links file [skip ci]"
+              git push origin "HEAD:refs/heads/$BASE_BRANCH"
+              echo 'pushed=true' >> "$GITHUB_OUTPUT"
+            fi
           fi
         env:
           BIN_LINKS: ${{ needs.release-github-PyPI.outputs.binary_download_links }}
           RECOVERY_TAG: ${{ inputs.recovery-tag }}
 
+          BASE_BRANCH: ${{ needs.bump-version.outputs.base-ref }}
+          SOURCE_SHA: ${{ needs.bump-version.outputs.source-ref }}
+        id: links
       - name: Record documentation source commit
         id: source
-        run: echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+        run: echo "ref=$SOURCE_SHA" >> "$GITHUB_OUTPUT"
 
+        env:
+          SOURCE_SHA: ${{ needs.bump-version.outputs.source-ref }}
       - name: Sync release branch into develop branch if exists (stable release)
-        if: inputs.recovery-tag == '' && inputs.pr-base-ref == inputs.release_branch
+        if: steps.links.outputs.pushed == 'true' && needs.bump-version.outputs.base-ref == inputs.release_branch
         run: |
           exists_in_remote=$(git ls-remote --heads origin "refs/heads/$PRE_BRANCH")
           echo "exists_in_remote: $exists_in_remote"
@@ -1029,8 +1093,6 @@ jobs:
           repository: ${{ inputs.website_source_org }}/${{ inputs.website_source_repo }}
           token: ${{ secrets.website-token }}
           persist-credentials: true
-          allow-unsafe-pr-checkout: true
-
       - name: Configure git
         uses: $/configure-git
 
@@ -1041,14 +1103,14 @@ jobs:
           path: docs/${{ needs.bump-version.outputs.new_tag }}
 
       - name: Update stable docs symlink
-        if: inputs.pr-base-ref == inputs.release_branch
+        if: needs.bump-version.outputs.base-ref == inputs.release_branch
         run: |
           ln -sfn "$TAG" docs/stable
         env:
           TAG: ${{ needs.bump-version.outputs.new_tag }}
 
       - name: Update pre-release docs symlink
-        if: inputs.pr-base-ref == inputs.pre_release_branch
+        if: needs.bump-version.outputs.base-ref == inputs.pre_release_branch
         run: |
           ln -sfn "$TAG" docs/dev
         env:
@@ -1061,7 +1123,7 @@ jobs:
           curl --fail --show-error --location "$URL" --output docs/make_vers_switcher.py
           python docs/make_vers_switcher.py "$DOC_PREFIX"
         env:
-          URL: https://raw.githubusercontent.com/${{ inputs.repository }}/${{ needs.bump-version.outputs.source-ref || github.ref_name }}/docs/make_vers_switcher.py
+          URL: https://raw.githubusercontent.com/${{ inputs.repository }}/${{ needs.bump-version.outputs.source-ref }}/docs/make_vers_switcher.py
           DOC_PREFIX: ${{ inputs.docs_url_prefix }}
 
       - name: Push changes

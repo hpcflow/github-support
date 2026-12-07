@@ -63,6 +63,26 @@ pre-release run pushed a commit after the release PR was merged, it creates a
 rejected push is retried up to three times; merge conflicts fail the step without
 updating the pre-release branch.
 
+## Release triggers
+
+Release callers run on pushes to protected `develop` and `main`. The read-only
+eligibility job checks the exact event SHA against associated merged PRs, preserves
+`[skip release]`, and requires a same-repository `develop` PR for stable releases.
+Direct pushes and generated version/docs commits do not release. The accepted
+commit is checked out explicitly; downstream builds use the resulting release SHA.
+Normal reruns remain disabled. Recovery continues to use the existing manual
+stable-tag workflow described below.
+
+Merge this implementation before updating the `python-release-workflow` template
+and generated hpcflow/MatFlow callers. Update both release branches, using
+`[skip release]` on migration PRs unless publication is intended. No event-policy
+exception is required. Callers need `pull-requests: read` and concurrency group
+`release` with `cancel-in-progress: false`.
+
+Validate eligibility with
+`python3 -m unittest discover -s scripts -p test_release_trigger.py -v`, alongside
+the existing three shell checks.
+
 ## Recovering a partially completed release
 
 The `release-impl.yml` workflow pushes the version commit and tag before generating
